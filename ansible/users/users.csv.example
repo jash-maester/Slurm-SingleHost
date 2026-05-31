@@ -1,0 +1,5 @@
+username,full_name,email,ssh_pubkey,tier,status,expiry_date,uid,gid,created_date,notes
+alice,Alice Smith,alice@example.com,"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample1ExampleKeyHashHere alice@laptop",gpu2,active,2027-08-31,,,,"member"
+bob,Bob Jones,bob@example.com,"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample2ExampleKeyHashHere bob@desktop",deadline,active,2026-06-15,,,,"conference deadline - temp upgrade"
+charlie,Charlie Lee,charlie@example.com,"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample3ExampleKeyHashHere charlie@mac",gpu1,active,,,,,"new member"
+old_user,Graduated Student,old@example.com,"",none,inactive,,,,,"left organization"

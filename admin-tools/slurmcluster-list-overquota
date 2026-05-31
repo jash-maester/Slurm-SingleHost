@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# ============================================================
+# /usr/local/sbin/slurmcluster-list-overquota
+# Find users over their /home quota and show what's eating their space.
+#
+# Usage:
+#   sudo slurmcluster-list-overquota                  # default: list everyone over 200 GB
+#   sudo slurmcluster-list-overquota --threshold 150  # threshold in GB
+#   sudo slurmcluster-list-overquota --detail jash    # deep dive into one user
+# ============================================================
+
+set -euo pipefail
+
+THRESHOLD_GB=200
+DETAIL_USER=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --threshold) THRESHOLD_GB="$2"; shift 2 ;;
+        --detail)    DETAIL_USER="$2"; shift 2 ;;
+        -h|--help)
+            grep '^#' "$0" | sed 's/^# \?//'
+            exit 0 ;;
+        *)  echo "Unknown arg: $1"; exit 2 ;;
+    esac
+done
+
+[[ $EUID -eq 0 ]] || { echo "Run as root."; exit 1; }
+
+GREEN=$'\e[32m'; RED=$'\e[31m'; YELLOW=$'\e[33m'
+BOLD=$'\e[1m'; CYAN=$'\e[36m'; RESET=$'\e[0m'
+
+# ─── Detail mode ──────────────────────────────────────────────
+if [[ -n "$DETAIL_USER" ]]; then
+    home="/home/$DETAIL_USER"
+    if [[ ! -d "$home" ]]; then
+        echo "${RED}No home dir at $home${RESET}"
+        exit 1
+    fi
+
+    echo "${BOLD}═════ $DETAIL_USER — /home breakdown ═════${RESET}"
+    echo
+    echo "${BOLD}Total:${RESET} $(du -sh "$home" 2>/dev/null | cut -f1)"
+    echo "${BOLD}NAS:${RESET}   $(du -sh "/storage/nas/$DETAIL_USER" 2>/dev/null | cut -f1) (unlimited)"
+    echo
+    echo "${BOLD}Top 20 largest sub-dirs in $home:${RESET}"
+    du -h --max-depth=2 "$home" 2>/dev/null \
+        | sort -hr \
+        | head -20 \
+        | awk '{printf "  %-10s  %s\n", $1, $2}'
+
+    echo
+    echo "${BOLD}Largest single files (>500 MB):${RESET}"
+    find "$home" -type f -size +500M -printf '%s\t%p\n' 2>/dev/null \
+        | sort -rn \
+        | head -20 \
+        | awk '{
+              size=$1; $1="";
+              if (size > 1073741824) printf "  %6.1f GB  %s\n", size/1073741824, $0;
+              else printf "  %6.0f MB  %s\n", size/1048576, $0;
+          }'
+
+    echo
+    echo "${BOLD}Common heavy-hitters:${RESET}"
+    for d in .conda .cache .local/share .vscode-server miniconda3 anaconda3 \
+             ".cache/pip" ".cache/huggingface" ".cache/torch" datasets data \
+             checkpoints runs logs wandb outputs; do
+        path="$home/$d"
+        if [[ -e "$path" ]]; then
+            sz=$(du -sh "$path" 2>/dev/null | cut -f1)
+            printf "  %-30s %s\n" "$d" "$sz"
+        fi
+    done
+    exit 0
+fi
+
+# ─── List mode ────────────────────────────────────────────────
+echo "${BOLD}Users over ${THRESHOLD_GB} GB on /home:${RESET}"
+echo
+
+threshold_kb=$((THRESHOLD_GB * 1024 * 1024))
+
+over_users=$(repquota -u /home 2>/dev/null \
+    | awk -v thr="$threshold_kb" '
+        /^[a-zA-Z_]/ && $1 != "root" && $1 != "User" && $3+0 > thr {
+            printf "%s|%d\n", $1, $3
+        }' \
+    | sort -t'|' -k2 -rn)
+
+if [[ -z "$over_users" ]]; then
+    echo "  ${GREEN}(no users over threshold)${RESET}"
+    exit 0
+fi
+
+printf "${BOLD}  %-22s %10s %10s %12s${RESET}\n" "USER" "/HOME" "/NAS" "ACTION"
+echo "  ──────────────────────────────────────────────────────────"
+
+while IFS='|' read -r user used_kb; do
+    used_gb=$((used_kb / 1024 / 1024))
+    nas_path="/storage/nas/$user"
+    if [[ -d "$nas_path" ]]; then
+        nas_size=$(du -sh "$nas_path" 2>/dev/null | cut -f1)
+    else
+        nas_size="—"
+    fi
+
+    if   [[ $used_gb -ge 500 ]]; then color="$RED"; sev="MIGRATE NOW"
+    elif [[ $used_gb -ge 300 ]]; then color="$RED"; sev="migrate"
+    elif [[ $used_gb -ge 200 ]]; then color="$YELLOW"; sev="over limit"
+    else                              color="$YELLOW"; sev="watch"
+    fi
+
+    printf "  %-22s ${color}%7d GB${RESET} %10s ${color}%12s${RESET}\n" \
+        "$user" "$used_gb" "$nas_size" "$sev"
+done <<< "$over_users"
+
+echo
+echo "${CYAN}Hint:${RESET} for a per-user breakdown, run:"
+echo "    sudo $0 --detail <username>"

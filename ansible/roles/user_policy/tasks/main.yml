@@ -1,0 +1,70 @@
+---
+# roles/user_policy/tasks/main.yml
+#
+# - Creates all tier Unix groups (slurmcluster-none, slurmcluster-gpu1, ..., slurmcluster-deadline)
+# - Creates the umbrella slurmcluster_users group
+# - Sets system-wide ulimits for slurmcluster_users
+# - Deploys a tier-aware login banner that runs from /etc/profile.d/
+
+# ── Tier groups ─────────────────────────────────────────────────────────
+- name: Create slurmcluster_users umbrella group
+  ansible.builtin.group:
+    name: slurmcluster_users
+    state: present
+
+- name: Create per-tier Unix groups
+  ansible.builtin.group:
+    name: "slurmcluster-{{ item.name }}"
+    state: present
+  loop: "{{ slurmcluster_tiers }}"
+
+# ── ulimits for all slurmcluster_users ─────────────────────────────────────────
+- name: Set resource limits for slurmcluster users
+  ansible.builtin.blockinfile:
+    path: /etc/security/limits.conf
+    marker: "# {mark} ANSIBLE MANAGED — the cluster user limits"
+    block: |
+      # the cluster GPU cluster user limits
+      # Prevent forkbombs and resource abuse outside of SLURM jobs
+      @slurmcluster_users    soft    nproc           4096
+      @slurmcluster_users    hard    nproc           8192
+      @slurmcluster_users    soft    nofile          65536
+      @slurmcluster_users    hard    nofile          65536
+      @slurmcluster_users    soft    stack           unlimited
+      @slurmcluster_users    hard    stack           unlimited
+      @slurmcluster_users    soft    memlock         unlimited
+      @slurmcluster_users    hard    memlock         unlimited
+
+# ── Shell environment + tier-aware MOTD ─────────────────────────────────
+- name: Deploy cluster shell profile (aliases + GPU env guard)
+  ansible.builtin.copy:
+    dest: /etc/profile.d/slurmcluster.sh
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # the cluster cluster shell environment
+      # Sourced for all interactive login shells
+
+      alias tq='squeue -u $USER -o "%-10i %-20j %-8T %-12l %-12L %R"'
+      alias tqa='squeue -o "%-10i %-15u %-20j %-8T %-12l %-12L %R"'
+      alias tstatus='slurmcluster-status'
+      alias tcancel='scancel'
+      alias tier='slurmcluster-tier'
+
+      # NCCL/PyTorch DDP default for DGX-1 hybrid cube-mesh
+      export NCCL_P2P_LEVEL=NVL
+
+      # Warn when shell is outside a SLURM allocation
+      if [ -z "${SLURM_JOB_ID:-}" ]; then
+          export CUDA_VISIBLE_DEVICES=""
+      fi
+
+- name: Deploy tier-aware login banner script
+  ansible.builtin.template:
+    src: tier_login_banner.sh.j2
+    dest: /etc/profile.d/zz-slurmcluster-banner.sh
+    owner: root
+    group: root
+    mode: "0644"
+

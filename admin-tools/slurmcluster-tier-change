@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# ============================================================
+# /usr/local/sbin/slurmcluster-tier-change
+# Set a user's DEFAULT SLURM tier without removing existing tier
+# associations. Users accumulate access as they move between tiers,
+# matching SLURM's native multi-association model.
+#
+# Usage:    sudo slurmcluster-tier-change <username> <new-tier>
+# Tiers:    none, gpu1, gpu2, gpu3, gpu4, deadline
+# Example:  sudo slurmcluster-tier-change jash deadline
+#
+# What this does, in order:
+#   1. ADD new tier association in sacctmgr (with DefaultQOS baked in)
+#   2. SET the user's DefaultAccount to the new tier
+#      (we set ONLY DefaultAccount here, not DefaultQOS, because
+#      `modify user X set DefaultQOS=Y` applies to ALL of X's
+#      associations and noisily fails on stale ones whose accounts
+#      don't expose Y; the DefaultQOS is already correct on the new
+#      association from step 1).
+#   3. ADD the user to the new tier's Unix group (additive — does
+#      NOT remove them from prior tier groups).
+#   4. Update /etc/slurmcluster/users.csv so sync_users.yml stays in sync.
+#
+# Why no removal of old associations:
+#   sacctmgr refuses to delete a user's current DefaultAccount, creating
+#   ordering complexity. Multi-association is the native SLURM model and
+#   per-QoS limits enforce caps regardless of which account a job picks.
+#   To submit under a non-default tier explicitly:  sbatch --account=<tier>
+# ============================================================
+
+set -euo pipefail
+
+ALL_TIERS=(none gpu1 gpu2 gpu3 gpu4 deadline)
+CSV_PATH="/etc/slurmcluster/users.csv"
+BACKUP_DIR="/etc/slurmcluster/backups"
+
+# ─── Arg parsing ──────────────────────────────────────────────
+if [[ $# -ne 2 ]]; then
+    echo "Usage: $0 <username> <new-tier>"
+    echo "Tiers: ${ALL_TIERS[*]}"
+    exit 2
+fi
+
+USERNAME="$1"
+NEW_TIER="$2"
+
+if [[ $EUID -ne 0 ]]; then
+    echo "Error: must run as root (use sudo)"
+    exit 1
+fi
+
+valid=0
+for t in "${ALL_TIERS[@]}"; do
+    [[ "$t" == "$NEW_TIER" ]] && valid=1
+done
+if [[ $valid -ne 1 ]]; then
+    echo "Error: invalid tier '$NEW_TIER'"
+    echo "Valid tiers: ${ALL_TIERS[*]}"
+    exit 2
+fi
+
+if ! id "$USERNAME" &>/dev/null; then
+    echo "Error: user '$USERNAME' does not exist on this system"
+    exit 1
+fi
+
+if ! getent group "slurmcluster-$NEW_TIER" &>/dev/null; then
+    echo "Error: Unix group 'slurmcluster-$NEW_TIER' does not exist"
+    exit 1
+fi
+
+if [[ ! -f "$CSV_PATH" ]]; then
+    echo "Warning: $CSV_PATH does not exist — CSV update will be skipped."
+    SKIP_CSV=1
+else
+    SKIP_CSV=0
+    if ! grep -q "^${USERNAME}," "$CSV_PATH"; then
+        echo "Warning: '$USERNAME' is not in $CSV_PATH"
+        echo "  sacctmgr/group changes will still apply, but the CSV won't be updated."
+        SKIP_CSV=1
+    fi
+fi
+
+echo "============================================================"
+echo "  Setting default tier for '$USERNAME' → '$NEW_TIER'"
+echo "============================================================"
+
+echo
+echo "── Before ──"
+sacctmgr show user "$USERNAME" withassoc format=user,defaultaccount,account,defaultqos 2>/dev/null || true
+echo "Unix groups: $(groups "$USERNAME" 2>/dev/null | cut -d: -f2-)"
+if [[ $SKIP_CSV -eq 0 ]]; then
+    CURRENT_CSV_TIER=$(awk -F',' -v u="$USERNAME" '$1 == u {print $5; exit}' "$CSV_PATH")
+    echo "CSV tier:    $CURRENT_CSV_TIER"
+fi
+echo
+
+# Step 1: add new association
+echo "Step 1/4: ensuring sacctmgr association with '$NEW_TIER' ..."
+sacctmgr -i add user "$USERNAME" \
+    Account="$NEW_TIER" \
+    DefaultQOS="slurmcluster-$NEW_TIER" 2>&1 | sed 's/^/  /' || true
+
+# Step 2: set DefaultAccount (per-user attribute, modifies cleanly)
+echo "Step 2/4: setting DefaultAccount to '$NEW_TIER' ..."
+sacctmgr -i modify user "$USERNAME" set \
+    DefaultAccount="$NEW_TIER" 2>&1 | sed 's/^/  /'
+
+# Step 3: add to Unix tier group (additive — never removes from prior tiers)
+echo "Step 3/4: adding user to Unix group 'slurmcluster-$NEW_TIER' ..."
+if id -nG "$USERNAME" | tr ' ' '\n' | grep -qx "slurmcluster-$NEW_TIER"; then
+    echo "  (already a member — no change)"
+else
+    gpasswd -a "$USERNAME" "slurmcluster-$NEW_TIER" 2>&1 | sed 's/^/  /'
+fi
+
+# Step 4: update the CSV
+echo "Step 4/4: updating $CSV_PATH ..."
+if [[ $SKIP_CSV -eq 1 ]]; then
+    echo "  (skipped — user not in CSV or CSV missing)"
+else
+    mkdir -p "$BACKUP_DIR"
+    chmod 0750 "$BACKUP_DIR"
+    BACKUP_FILE="$BACKUP_DIR/users.csv.$(date +%Y%m%d-%H%M%S).bak"
+    cp -p "$CSV_PATH" "$BACKUP_FILE"
+    echo "  backed up CSV to $BACKUP_FILE"
+
+    (
+        flock -w 10 9 || { echo "  ERROR: could not lock CSV — aborting"; exit 3; }
+        # awk-based edit: only touches column 5 (tier) of the matching row.
+        # Robust against commas in quoted fields (e.g. notes column).
+        awk -F',' -v OFS=',' -v u="$USERNAME" -v t="$NEW_TIER" '
+            $1 == u { $5 = t }
+            { print }
+        ' "$CSV_PATH" > "$CSV_PATH.tmp"
+
+        if cmp -s "$CSV_PATH" "$CSV_PATH.tmp"; then
+            echo "  no change needed (CSV already shows '$NEW_TIER')"
+            rm -f "$CSV_PATH.tmp"
+        else
+            mv "$CSV_PATH.tmp" "$CSV_PATH"
+            chown root:root "$CSV_PATH"
+            chmod 0640 "$CSV_PATH"
+            echo "  CSV updated"
+        fi
+    ) 9>"$CSV_PATH.lock"
+fi
+
+echo
+echo "── After ──"
+sacctmgr show user "$USERNAME" withassoc format=user,defaultaccount,account,defaultqos
+echo "Unix groups: $(groups "$USERNAME" 2>/dev/null | cut -d: -f2-)"
+if [[ $SKIP_CSV -eq 0 ]]; then
+    NEW_CSV_TIER=$(awk -F',' -v u="$USERNAME" '$1 == u {print $5; exit}' "$CSV_PATH")
+    echo "CSV tier:    $NEW_CSV_TIER"
+fi
+
+echo
+echo "============================================================"
+echo "  Done. Default tier is now '$NEW_TIER'."
+echo "  To submit under a non-default tier:  sbatch --account=<tier> ..."
+echo "============================================================"

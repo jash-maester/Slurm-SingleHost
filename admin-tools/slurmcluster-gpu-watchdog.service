@@ -1,0 +1,8 @@
+[Unit]
+Description=SLURM cluster — kill unauthorized GPU processes
+After=slurmd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/slurmcluster-gpu-watchdog
+SuccessExitStatus=0 1
